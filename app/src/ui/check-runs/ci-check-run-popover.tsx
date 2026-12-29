@@ -294,7 +294,8 @@ export class AgentMergeRow extends React.PureComponent<
       selectedActions !== null &&
       draftBasis?.identity === agentMergeIdentity(this.props) &&
       this.getSelectionChange(
-        draftBasis.savedActions ?? [],
+        draftBasis.savedActions ??
+          getDefaultAgentMergeActions(draftBasis.offeredActions),
         selectedActions
       ) !== 'unchanged'
     )
@@ -602,7 +603,7 @@ export class AgentMergeRow extends React.PureComponent<
       return
     }
     this.setState(({ selectedActions }) => {
-      const selected = selectedActions ?? enrollment?.allowed_actions ?? []
+      const selected = selectedActions ?? this.getBaseSelection()
       return {
         selectedActions: selected.includes(action)
           ? selected.filter(saved => saved !== action)
@@ -610,6 +611,20 @@ export class AgentMergeRow extends React.PureComponent<
         draftBasis: this.getDraftBasis(),
       }
     })
+  }
+
+  /** Saved actions, or GitHub.com's default actions before enrollment. */
+  private getBaseSelection(): ReadonlyArray<string> {
+    const { enrollment, capabilities } = this.state
+    return typeof enrollment === 'string'
+      ? []
+      : enrollment !== null
+      ? enrollment.allowed_actions
+      : typeof capabilities === 'string'
+      ? []
+      : getDefaultAgentMergeActions(
+          capabilities.agentMerge?.availableActions ?? null
+        )
   }
 
   private getSubmission() {
@@ -622,7 +637,7 @@ export class AgentMergeRow extends React.PureComponent<
       return 'pending'
     }
     const saved = enrollment?.allowed_actions ?? []
-    const selected = selectedActions ?? saved
+    const selected = selectedActions ?? this.getBaseSelection()
     return selected.length === 0
       ? 'empty'
       : this.getSelectionChange(saved, selected)
@@ -663,7 +678,14 @@ export class AgentMergeRow extends React.PureComponent<
 
     const write = Symbol()
     this.activeWrite = write
-    this.setState({ submitting: 'update', writeError: null, unassigned: false })
+    // Keep one-click defaults visible if the write can't be confirmed.
+    this.setState(({ selectedActions, draftBasis }) => ({
+      submitting: 'update',
+      writeError: null,
+      unassigned: false,
+      selectedActions: selectedActions ?? actions,
+      draftBasis: selectedActions === null ? this.getDraftBasis() : draftBasis,
+    }))
     const { dispatcher, localRepository, pullRequest } = this.props
     const result = await dispatcher
       .updateAgentMergeEnrollment(
@@ -800,7 +822,9 @@ export class AgentMergeRow extends React.PureComponent<
       enrollment === null &&
       this.canEditActions() &&
       typeof capabilities !== 'string' &&
-      (capabilities.agentMerge?.availableActions?.length ?? 0) > 0
+      getDefaultAgentMergeActions(
+        capabilities.agentMerge?.availableActions ?? null
+      ).length > 0
     const status = pullRequestClosed
       ? 'Copilot cannot watch this pull request'
       : enrollment === 'loading'
@@ -841,6 +865,28 @@ export class AgentMergeRow extends React.PureComponent<
         {saved !== null && this.renderSavedActions(saved)}
       </span>,
       <>
+        {enrollment === null &&
+          !pullRequestClosed &&
+          ((canWatch && this.state.saveUnconfirmed === null) ||
+            this.state.submitting === 'update') && (
+            <Button
+              className="agent-merge-watch"
+              onClick={this.onSubmit}
+              ariaDescribedBy={
+                expanded && this.getSubmission() === 'empty'
+                  ? `${this.idPrefix}-selection-required`
+                  : undefined
+              }
+              disabled={
+                this.state.submitting !== false ||
+                typeof this.getSubmission() === 'string'
+              }
+            >
+              {this.state.submitting === 'update'
+                ? 'Enabling agent merge…'
+                : 'Watch and fix'}
+            </Button>
+          )}
         {sessionURL != null && (
           <LinkButton uri={sessionURL}>View session</LinkButton>
         )}
@@ -910,6 +956,19 @@ export class AgentMergeRow extends React.PureComponent<
       </span>
     )
   }
+}
+
+const defaultActionsHelp =
+  'Fix failed Actions workflows is selected by default when offered.'
+
+/** GitHub.com's default: fix failed workflows, else the first offered action. */
+function getDefaultAgentMergeActions(
+  available: ReadonlyArray<string> | null
+): ReadonlyArray<AgentMergeAction> {
+  const offered = (available ?? []).flatMap(offer =>
+    agentMergeActions.filter(action => action.toUpperCase() === offer)
+  )
+  return offered.includes('fix_ci') ? ['fix_ci'] : offered.slice(0, 1)
 }
 
 /** GitHub.com's wording for an action Copilot won't take. */
@@ -983,7 +1042,10 @@ function renderAgentMergeRow(
     capabilities.viewerCanSeeAgentMerge === true
       ? capabilities.agentMerge?.availableActions ?? null
       : null
-  const selected = selectedActions ?? saved?.allowed_actions ?? []
+  const selected =
+    selectedActions ??
+    saved?.allowed_actions ??
+    getDefaultAgentMergeActions(available)
   const actions = agentMergeActions.filter(action =>
     available === null
       ? saved?.allowed_actions.includes(action) || selected.includes(action)
@@ -1007,6 +1069,7 @@ function renderAgentMergeRow(
             selectedActions.includes(action)
         )
   const showUpdate =
+    saved !== null &&
     !pullRequestClosed &&
     (operation === 'update' || (editable && actions.length > 0))
 
@@ -1027,6 +1090,7 @@ function renderAgentMergeRow(
         />
       </Button>
       {controls}
+      {writeError !== null && <p role="alert">{writeError}</p>}
       {expanded && (
         <div id={settingsId} className="agent-merge-settings">
           {(saved !== null || editable || selectedActions !== null) && (
@@ -1107,7 +1171,7 @@ function renderAgentMergeRow(
               {editable && (
                 <p className="agent-merge-helper">
                   {saved === null
-                    ? 'Watch and fix starts with these actions.'
+                    ? `Watch and fix starts with these actions. ${defaultActionsHelp}`
                     : 'Changes are local until applied. A refresh may discard the draft.'}
                 </p>
               )}
@@ -1140,17 +1204,11 @@ function renderAgentMergeRow(
                 disabled={submitting || typeof submission === 'string'}
                 ariaDescribedBy={selectionDescription}
               >
-                {saved === null
-                  ? operation === 'update'
-                    ? 'Enabling agent merge…'
-                    : 'Watch and fix'
-                  : operation === 'update'
-                  ? 'Applying…'
-                  : 'Apply'}
+                {operation === 'update' ? 'Applying…' : 'Apply'}
               </Button>
             )}
           </div>
-          {showUpdate && (
+          {(showUpdate || (saved === null && editable)) && (
             <p id={`${idPrefix}-selection-required`} aria-live="polite">
               {selectionRequired ? 'Select at least one action.' : null}
             </p>
@@ -1159,7 +1217,6 @@ function renderAgentMergeRow(
             saved !== null &&
             !submitting &&
             submission === 'unchanged' && <p>No changes to apply.</p>}
-          {writeError !== null && <p role="alert">{writeError}</p>}
         </div>
       )}
     </div>
